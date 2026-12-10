@@ -1245,6 +1245,32 @@ The query and passage prefixes default to E5's (`query: `, `passage: `); clear t
 
 </ProviderSetup>
 
+### OpenVINO (NPU) {#embeddings-openvino}
+
+Runs the same encoder through OpenVINO on an Intel NPU, in the API process: the NPU compiles its own graph and the CPU and GPU stay free.
+
+<ProviderSetup>
+
+Export the model to an OpenVINO IR once:
+
+```bash
+pip install 'hindsight-api-slim[local-openvino]'
+python hindsight-api-slim/scripts/export-embedding-openvino.py \
+  --model BAAI/bge-large-zh-v1.5 --output ~/.hindsight/models/bge-large-zh-v1.5-ov
+```
+
+Then point the provider at the IR:
+
+```bash
+export HINDSIGHT_API_EMBEDDINGS_PROVIDER=openvino
+export HINDSIGHT_API_EMBEDDINGS_OPENVINO_MODEL_PATH=~/.hindsight/models/bge-large-zh-v1.5-ov/model.xml
+export HINDSIGHT_API_EMBEDDINGS_OPENVINO_DEVICE=NPU
+```
+
+The NPU needs a static input shape, so the provider compiles one graph per sequence length in `HINDSIGHT_API_EMBEDDINGS_OPENVINO_BUCKETS` (default `128,512`) and pads every text up to the next bucket. Each graph holds its own copy of the weights and takes tens of seconds to compile; `HINDSIGHT_API_EMBEDDINGS_OPENVINO_CACHE_DIR` caches them so a restart is fast. Keep the list short: every extra bucket multiplies both memory and startup time. Without an NPU, set `DEVICE=CPU`, which runs the same graph through OpenVINO's CPU plugin.
+
+</ProviderSetup>
+
 ### OpenAI {#embeddings-openai}
 
 OpenAI embeddings, and Azure OpenAI or any compatible API with a base URL.

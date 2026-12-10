@@ -60,6 +60,7 @@ from ..config import (
     ENV_EMBEDDINGS_LITELLM_DIMENSIONS,
     ENV_EMBEDDINGS_NVIDIA_API_KEY,
     ENV_EMBEDDINGS_OPENAI_API_KEY,
+    ENV_EMBEDDINGS_OPENVINO_MODEL_PATH,
     ENV_EMBEDDINGS_PROVIDER,
     ENV_EMBEDDINGS_TEI_URL,
     ENV_EMBEDDINGS_ZEROENTROPY_API_KEY,
@@ -801,6 +802,214 @@ class OnnxEmbeddings(Embeddings):
             embeddings = embeddings / norms
 
         return embeddings.astype(float).tolist()
+
+
+class OpenVINOEmbeddings(Embeddings):
+    """Embeddings from an OpenVINO IR, typically compiled for the Intel NPU.
+
+    The NPU needs a static input shape, so one IR covers one sequence length and this
+    provider compiles one graph per bucket length once, then pads each text to the
+    smallest bucket that holds it. Compilation is slow and every compiled graph keeps
+    its own copy of the weights, so keep ``buckets`` short and pick the lengths the
+    workload actually uses.
+
+    The IR must take ``input_ids`` and ``attention_mask`` as int64 ``[1, L]`` tensors
+    and return either a ``[1, L, hidden]`` last hidden state (pooled here) or an
+    already-pooled ``[1, hidden]`` vector. ``scripts/export-embedding-openvino.py``
+    exports such an IR from any Hugging Face encoder.
+    """
+
+    def __init__(
+        self,
+        model_path: str,
+        tokenizer_name_or_path: str | None = None,
+        device: str = "NPU",
+        max_tokens: int = 512,
+        pooling: str = "cls",
+        normalize: bool = True,
+        dimensions: int | None = None,
+        buckets: str = "128,512",
+        cache_dir: str | None = None,
+        query_prefix: str = "",
+        passage_prefix: str = "",
+    ):
+        if not model_path:
+            raise ValueError(
+                "OpenVINO embeddings needs HINDSIGHT_API_EMBEDDINGS_OPENVINO_MODEL_PATH (the exported model.xml)"
+            )
+        self.model_path = model_path
+        self.tokenizer_name_or_path = tokenizer_name_or_path or (os.path.dirname(model_path) or model_path)
+        device_upper = device.upper()
+        if device_upper not in {"NPU", "CPU", "GPU"}:
+            raise ValueError(f"OpenVINO embeddings device must be NPU, CPU or GPU, got {device!r}")
+        self.device = device_upper
+        if max_tokens < 1:
+            raise ValueError("OpenVINO embeddings max_tokens must be >= 1")
+        self.max_tokens = max_tokens
+        self.pooling = pooling.lower()
+        if self.pooling not in {"mean", "cls"}:
+            raise ValueError("OpenVINO embeddings pooling must be 'mean' or 'cls'")
+        self.normalize = normalize
+        self.configured_dimensions = dimensions
+        parsed = sorted({int(part) for part in str(buckets).split(",") if part.strip()})
+        if not parsed:
+            raise ValueError("OpenVINO embeddings buckets must be a comma-separated list of lengths")
+        # A length above max_tokens can never be used: inputs are truncated to max_tokens.
+        lengths = [length for length in parsed if 1 <= length <= max_tokens]
+        if not lengths:
+            lengths = [max_tokens]
+        if lengths[-1] != max_tokens:
+            lengths.append(max_tokens)
+        self.buckets = sorted(set(lengths))
+        self.cache_dir = cache_dir
+        self.query_prefix = query_prefix
+        self.passage_prefix = passage_prefix
+        self.model_name = os.path.basename(os.path.normpath(self.tokenizer_name_or_path))
+        self._compiled: dict[int, Any] = {}
+        self._tokenizer: Any = None
+        self._infer_lock = threading.Lock()
+        self._dimension: int | None = dimensions
+
+    @property
+    def provider_name(self) -> str:
+        return "openvino"
+
+    @property
+    def dimension(self) -> int:
+        if self._dimension is None:
+            raise RuntimeError("Embeddings not initialized. Call initialize() first.")
+        return self._dimension
+
+    @staticmethod
+    def _input_names(model: Any) -> list[str]:
+        names: list[str] = []
+        for output in model.inputs:
+            try:
+                names.append(output.get_any_name())
+            except AttributeError:  # OpenVINO < 2024 exposes only any_name
+                names.append(output.any_name)
+        return names
+
+    async def initialize(self) -> None:
+        if self._compiled and self._tokenizer is not None:
+            return
+
+        # Imports openvino/transformers; see LOCAL_MODEL_BUILD_LOCK.
+        with LOCAL_MODEL_BUILD_LOCK:
+            try:
+                import openvino as ov
+                from transformers import AutoTokenizer
+            except ImportError as exc:
+                raise ImportError(
+                    "openvino and transformers are required for OpenVINOEmbeddings. "
+                    "Install with: pip install 'hindsight-api-slim[local-openvino]'"
+                ) from exc
+
+            core = ov.Core()
+            if self.cache_dir:
+                os.makedirs(self.cache_dir, exist_ok=True)
+                # NPU compilation is the expensive part; the cache skips it on restart.
+                core.set_property({"CACHE_DIR": self.cache_dir})
+            available = list(core.available_devices)
+            # GPU.0 / GPU.1 expose the same family; the bare name selects the default.
+            if not any(item == self.device or item.startswith(f"{self.device}.") for item in available):
+                raise RuntimeError(
+                    f"OpenVINO device {self.device} is not available (devices: {available or 'none'}). "
+                    "Install the NPU driver, or set HINDSIGHT_API_EMBEDDINGS_OPENVINO_DEVICE=CPU."
+                )
+
+            logger.info(
+                "Embeddings: initializing OpenVINO provider from %s (device=%s, buckets=%s)",
+                self.model_path,
+                self.device,
+                self.buckets,
+            )
+            for length in self.buckets:
+                model = core.read_model(self.model_path)
+                missing = {"input_ids", "attention_mask"} - set(self._input_names(model))
+                if missing:
+                    raise ValueError(
+                        f"OpenVINO IR {self.model_path} is missing input(s) {sorted(missing)} "
+                        f"(found {self._input_names(model)}); "
+                        "export it with scripts/export-embedding-openvino.py"
+                    )
+                model.reshape({"input_ids": [1, length], "attention_mask": [1, length]})
+                self._compiled[length] = core.compile_model(model, self.device)
+            tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_name_or_path)
+
+        self._tokenizer = tokenizer
+        try:
+            probe = self._encode_sync(["hindsight startup probe"])
+            detected = len(probe[0])
+            assert_finite_local_output(probe, label=f"Embeddings[openvino:{self.model_name}]")
+            if self.configured_dimensions is not None and detected != self.configured_dimensions:
+                raise ValueError(
+                    f"Configured OpenVINO embedding dimension {self.configured_dimensions} "
+                    f"does not match model output {detected}"
+                )
+        except Exception:
+            # A failed warm-up must not make the next initialize() look successful.
+            self._compiled = {}
+            self._tokenizer = None
+            raise
+        self._dimension = detected
+        logger.info(
+            "Embeddings: OpenVINO provider initialized (dim: %s, device: %s, buckets: %s)",
+            self._dimension,
+            self.device,
+            self.buckets,
+        )
+
+    async def encode(self, texts: list[str]) -> list[list[float]]:
+        """Embed ``texts`` on a worker thread.
+
+        Tokenization is Python and the inference call is a blocking C++ call, so a
+        worker thread keeps the event loop free; to_thread copies contextvars.
+        """
+        return await asyncio.to_thread(self._encode_sync, texts)
+
+    def _encode_sync(self, texts: list[str]) -> list[list[float]]:
+        if not self._compiled or self._tokenizer is None:
+            raise RuntimeError("Embeddings not initialized. Call initialize() first.")
+        return [self._encode_one(text) for text in texts]
+
+    def _encode_one(self, text: str) -> list[float]:
+        import numpy as np
+
+        encoded = self._tokenizer(text, truncation=True, max_length=self.max_tokens, return_tensors="np")
+        input_ids = np.asarray(encoded["input_ids"], dtype=np.int64)
+        attention_mask = np.asarray(encoded["attention_mask"], dtype=np.int64)
+        length = next(bucket for bucket in self.buckets if bucket >= input_ids.shape[1])
+        pad = length - input_ids.shape[1]
+        if pad:
+            pad_id = self._tokenizer.pad_token_id or 0
+            input_ids = np.pad(input_ids, ((0, 0), (0, pad)), constant_values=pad_id)
+            attention_mask = np.pad(attention_mask, ((0, 0), (0, pad)), constant_values=0)
+
+        compiled = self._compiled[length]
+        # The NPU runs one inference stream; serializing here keeps concurrent callers
+        # from piling onto the same device queue and makes latency predictable.
+        with self._infer_lock:
+            outputs = compiled({"input_ids": input_ids, "attention_mask": attention_mask})
+            hidden = np.asarray(outputs[compiled.output(0)])
+        if hidden.ndim == 3:
+            token_embeddings = hidden[0]
+            if self.pooling == "cls":
+                pooled = token_embeddings[0]
+            else:
+                mask = attention_mask[0].astype(np.float32)
+                pooled = (token_embeddings * mask[:, None]).sum(axis=0) / max(float(mask.sum()), 1e-9)
+        elif hidden.ndim == 2:
+            # Exported with pooling baked in; nothing left to pool.
+            pooled = hidden[0]
+        else:
+            raise ValueError(f"OpenVINO embedding output has unexpected shape {hidden.shape}")
+        vector = np.asarray(pooled, dtype=np.float32)
+        if self.normalize:
+            norm = float(np.linalg.norm(vector))
+            if norm:
+                vector = vector / norm
+        return vector.astype(float).tolist()
 
 
 class RemoteTEIEmbeddings(Embeddings):
@@ -2648,6 +2857,25 @@ def _create_embeddings(config: "ConfigLike") -> Embeddings:
             device=config.embeddings_onnx_device,
             cuda_device_id=config.embeddings_onnx_cuda_device_id,
         )
+    elif provider == "openvino":
+        model_path = config.embeddings_openvino_model_path
+        if not model_path:
+            raise ValueError(
+                f"{ENV_EMBEDDINGS_OPENVINO_MODEL_PATH} is required when {ENV_EMBEDDINGS_PROVIDER} is 'openvino'"
+            )
+        return OpenVINOEmbeddings(
+            model_path=model_path,
+            tokenizer_name_or_path=config.embeddings_openvino_tokenizer_name_or_path,
+            device=config.embeddings_openvino_device,
+            max_tokens=config.embeddings_openvino_max_tokens,
+            pooling=config.embeddings_openvino_pooling,
+            normalize=config.embeddings_openvino_normalize,
+            dimensions=config.embeddings_openvino_dimensions,
+            buckets=config.embeddings_openvino_buckets,
+            cache_dir=config.embeddings_openvino_cache_dir,
+            query_prefix=query_prefix,
+            passage_prefix=passage_prefix,
+        )
     elif provider == "openai":
         # Use dedicated embeddings API key, or fall back to LLM API key
         api_key = config.embeddings_openai_api_key
@@ -2860,5 +3088,5 @@ def _create_embeddings(config: "ConfigLike") -> Embeddings:
         raise ValueError(
             f"Unknown embeddings provider: {provider}. "
             f"Supported: 'local', 'onnx', 'tei', 'openai', 'openai-codex', 'openrouter', 'requesty', 'cohere', 'google', "
-            f"'zeroentropy', 'hindsight', 'nvidia', 'litellm', 'litellm-sdk'"
+            f"'zeroentropy', 'hindsight', 'nvidia', 'litellm', 'litellm-sdk', 'openvino'"
         )

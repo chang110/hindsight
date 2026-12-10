@@ -613,6 +613,15 @@ ENV_EMBEDDINGS_ONNX_BATCH_SIZE = "HINDSIGHT_API_EMBEDDINGS_ONNX_BATCH_SIZE"
 ENV_EMBEDDINGS_ONNX_CPU_MEM_ARENA = "HINDSIGHT_API_EMBEDDINGS_ONNX_CPU_MEM_ARENA"
 ENV_EMBEDDINGS_ONNX_DEVICE = "HINDSIGHT_API_EMBEDDINGS_ONNX_DEVICE"
 ENV_EMBEDDINGS_ONNX_CUDA_DEVICE_ID = "HINDSIGHT_API_EMBEDDINGS_ONNX_CUDA_DEVICE_ID"
+ENV_EMBEDDINGS_OPENVINO_MODEL_PATH = "HINDSIGHT_API_EMBEDDINGS_OPENVINO_MODEL_PATH"
+ENV_EMBEDDINGS_OPENVINO_TOKENIZER_NAME_OR_PATH = "HINDSIGHT_API_EMBEDDINGS_OPENVINO_TOKENIZER_NAME_OR_PATH"
+ENV_EMBEDDINGS_OPENVINO_DEVICE = "HINDSIGHT_API_EMBEDDINGS_OPENVINO_DEVICE"
+ENV_EMBEDDINGS_OPENVINO_MAX_TOKENS = "HINDSIGHT_API_EMBEDDINGS_OPENVINO_MAX_TOKENS"
+ENV_EMBEDDINGS_OPENVINO_POOLING = "HINDSIGHT_API_EMBEDDINGS_OPENVINO_POOLING"
+ENV_EMBEDDINGS_OPENVINO_NORMALIZE = "HINDSIGHT_API_EMBEDDINGS_OPENVINO_NORMALIZE"
+ENV_EMBEDDINGS_OPENVINO_DIMENSIONS = "HINDSIGHT_API_EMBEDDINGS_OPENVINO_DIMENSIONS"
+ENV_EMBEDDINGS_OPENVINO_BUCKETS = "HINDSIGHT_API_EMBEDDINGS_OPENVINO_BUCKETS"
+ENV_EMBEDDINGS_OPENVINO_CACHE_DIR = "HINDSIGHT_API_EMBEDDINGS_OPENVINO_CACHE_DIR"
 ENV_EMBEDDINGS_TEI_URL = "HINDSIGHT_API_EMBEDDINGS_TEI_URL"
 ENV_EMBEDDINGS_TEI_BATCH_SIZE = "HINDSIGHT_API_EMBEDDINGS_TEI_BATCH_SIZE"
 ENV_EMBEDDINGS_OPENAI_API_KEY = "HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY"
@@ -1489,6 +1498,15 @@ DEFAULT_EMBEDDINGS_ONNX_BATCH_SIZE = 32
 DEFAULT_EMBEDDINGS_ONNX_CPU_MEM_ARENA = False  # Disable ONNX CPU memory arena to bound RSS
 DEFAULT_EMBEDDINGS_ONNX_DEVICE = "cpu"
 DEFAULT_EMBEDDINGS_ONNX_CUDA_DEVICE_ID = 0
+DEFAULT_EMBEDDINGS_OPENVINO_DEVICE = "NPU"
+DEFAULT_EMBEDDINGS_OPENVINO_MAX_TOKENS = 512
+DEFAULT_EMBEDDINGS_OPENVINO_POOLING = "cls"
+DEFAULT_EMBEDDINGS_OPENVINO_NORMALIZE = True
+# Sequence lengths the provider compiles and caches. Every extra bucket costs a compiled
+# graph (NPU compilation is slow and weights are held per compiled graph), so keep this
+# short: one bucket for typical sentence-sized inputs, one for the full model width.
+DEFAULT_EMBEDDINGS_OPENVINO_BUCKETS = "128,512"
+DEFAULT_EMBEDDINGS_OPENVINO_CACHE_DIR = None
 DEFAULT_EMBEDDINGS_OPENAI_MODEL = "text-embedding-3-small"
 DEFAULT_EMBEDDINGS_OPENAI_BATCH_SIZE = 100
 # Texts per TEI /embed request, and the unit the client fans out over (see
@@ -3959,6 +3977,15 @@ class HindsightConfig:
     embeddings_onnx_cpu_mem_arena: bool
     embeddings_onnx_device: str
     embeddings_onnx_cuda_device_id: int
+    embeddings_openvino_model_path: str | None
+    embeddings_openvino_tokenizer_name_or_path: str | None
+    embeddings_openvino_device: str
+    embeddings_openvino_max_tokens: int
+    embeddings_openvino_pooling: str
+    embeddings_openvino_normalize: bool
+    embeddings_openvino_dimensions: int | None
+    embeddings_openvino_buckets: str
+    embeddings_openvino_cache_dir: str | None
     embeddings_tei_url: str | None
     embeddings_openai_api_key: str | None
     embeddings_openai_model: str
@@ -5489,6 +5516,35 @@ class HindsightConfig:
                 getenv(ENV_EMBEDDINGS_ONNX_CUDA_DEVICE_ID),
                 DEFAULT_EMBEDDINGS_ONNX_CUDA_DEVICE_ID,
             ),
+            embeddings_openvino_model_path=getenv(ENV_EMBEDDINGS_OPENVINO_MODEL_PATH) or None,
+            embeddings_openvino_tokenizer_name_or_path=getenv(ENV_EMBEDDINGS_OPENVINO_TOKENIZER_NAME_OR_PATH) or None,
+            embeddings_openvino_device=_parse_optional_choice(
+                ENV_EMBEDDINGS_OPENVINO_DEVICE,
+                getenv(ENV_EMBEDDINGS_OPENVINO_DEVICE),
+                frozenset({"npu", "cpu", "gpu"}),
+            )
+            or DEFAULT_EMBEDDINGS_OPENVINO_DEVICE,
+            embeddings_openvino_max_tokens=_parse_positive_int(
+                ENV_EMBEDDINGS_OPENVINO_MAX_TOKENS,
+                getenv(ENV_EMBEDDINGS_OPENVINO_MAX_TOKENS),
+                DEFAULT_EMBEDDINGS_OPENVINO_MAX_TOKENS,
+            ),
+            embeddings_openvino_pooling=_parse_optional_choice(
+                ENV_EMBEDDINGS_OPENVINO_POOLING,
+                getenv(ENV_EMBEDDINGS_OPENVINO_POOLING),
+                frozenset({"mean", "cls"}),
+            )
+            or DEFAULT_EMBEDDINGS_OPENVINO_POOLING,
+            embeddings_openvino_normalize=getenv(
+                ENV_EMBEDDINGS_OPENVINO_NORMALIZE, str(DEFAULT_EMBEDDINGS_OPENVINO_NORMALIZE)
+            ).lower()
+            in ("true", "1"),
+            embeddings_openvino_dimensions=_parse_optional_positive_int(
+                ENV_EMBEDDINGS_OPENVINO_DIMENSIONS,
+                getenv(ENV_EMBEDDINGS_OPENVINO_DIMENSIONS),
+            ),
+            embeddings_openvino_buckets=getenv(ENV_EMBEDDINGS_OPENVINO_BUCKETS, DEFAULT_EMBEDDINGS_OPENVINO_BUCKETS),
+            embeddings_openvino_cache_dir=getenv(ENV_EMBEDDINGS_OPENVINO_CACHE_DIR) or None,
             embeddings_tei_url=getenv(ENV_EMBEDDINGS_TEI_URL),
             # Falls back to the shared LLM key, the way every other OpenAI-compatible
             # embeddings provider here does: one key configured once covers both.

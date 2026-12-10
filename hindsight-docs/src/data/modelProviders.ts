@@ -136,6 +136,7 @@ const embeddings = fromRows('embeddings', [
   ['hindsight', 'Hindsight Inference', 'hs-embed-1', HINDSIGHT_ICON],
   ['local', 'Local (SentenceTransformers)', 'BAAI/bge-small-en-v1.5'],
   ['onnx', 'ONNX Runtime', 'intfloat/multilingual-e5-small'],
+  ['openvino', 'OpenVINO (NPU)'],
   ['openai', 'OpenAI', 'text-embedding-3-small', 'openai'],
   ['openai-codex', 'OpenAI Codex', 'text-embedding-3-small', 'openai-codex'],
   ['openrouter', 'OpenRouter', 'perplexity/pplx-embed-v1-0.6b', 'openrouter'],
