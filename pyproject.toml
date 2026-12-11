@@ -5,7 +5,17 @@ members = ["hindsight-all", "hindsight-api", "hindsight-api-slim", "hindsight-al
 # Allow uv to search all configured indexes for packages, not just the first one
 # This prevents dependency resolution failures when using pytorch index + PyPI
 index-strategy = "unsafe-best-match"
-dev-dependencies = []
+dev-dependencies = [
+    # The plugin's autostart path runs `uv run --directory <this repo> hindsight-embed`,
+    # which installs dev-dependencies by default. The OpenVINO embeddings provider
+    # (this fork) needs these in the workspace venv or the daemon dies at startup with
+    # "Unknown embeddings provider: openvino". Mirrors hindsight-api-slim's local-openvino extra.
+    "openvino>=2025.0.0",
+    "transformers>=5.22.1",
+    "tokenizers>=0.23.1,<0.24.0",
+    "numpy>=1.26.0",
+    "huggingface-hub>=0.20.0",
+]
 # magika 0.6.x (pinned by every markitdown release) caps onnxruntime<=1.20.1 on
 # win32 only, but the universal lock applied that cap everywhere, and 1.20.1 has
 # no cp314 wheels. This forks onnxruntime per platform. Drop it once markitdown

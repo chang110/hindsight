@@ -35,6 +35,15 @@ members = [
 constraints = [{ name = "onnxruntime", marker = "sys_platform != 'win32'", specifier = ">=1.24.1" }]
 overrides = [{ name = "filelock", specifier = ">=4.2.1" }]
 
+[manifest.dependency-groups]
+dev = [
+    { name = "huggingface-hub", specifier = ">=0.20.0" },
+    { name = "numpy", specifier = ">=1.26.0" },
+    { name = "openvino", specifier = ">=2025.0.0" },
+    { name = "tokenizers", specifier = ">=0.23.1,<0.24.0" },
+    { name = "transformers", specifier = ">=5.22.1" },
+]
+
 [[package]]
 name = "aiofile"
 version = "3.9.0"
